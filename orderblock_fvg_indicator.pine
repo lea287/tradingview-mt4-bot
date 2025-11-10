@@ -1,0 +1,172 @@
+//@version=5
+indicator("Flux Liquidity Order Blocks & FVG", "Flux Liquidity OB/FVG", overlay=true, max_labels_count=500, max_lines_count=500, max_boxes_count=500)
+
+// === Paramètres utilisateur ===
+timeframesInput = input.string_array(title="Unités de temps à surveiller", defval=["60", "30", "15", "5"])
+emaLength = input.int(50, "Période EMA (flux du marché)", minval=10)
+structureLookback = input.int(5, "Longueur MSS / BOS", minval=2, maxval=20)
+atrDisplacement = input.float(0.5, "Multiplicateur ATR pour valider la discontinuité", minval=0.1, maxval=3.0, step=0.1)
+showBoxes = input.bool(true, "Afficher les zones FVG")
+showOrderBlocks = input.bool(true, "Afficher les ordres blocks")
+extendBars = input.int(25, "Projection des zones (barres)", minval=1, maxval=200)
+
+// === Fonctions utilitaires ===
+f_sweepBull() =>
+    swingCurr = ta.valuewhen(ta.pivotlow(low, 3, 3), low, 0)
+    swingPrev = ta.valuewhen(ta.pivotlow(low, 3, 3), low, 1)
+    not na(swingCurr) and not na(swingPrev) and swingCurr < swingPrev and low < swingPrev and close > swingCurr
+
+f_sweepBear() =>
+    swingCurr = ta.valuewhen(ta.pivothigh(high, 3, 3), high, 0)
+    swingPrev = ta.valuewhen(ta.pivothigh(high, 3, 3), high, 1)
+    not na(swingCurr) and not na(swingPrev) and swingCurr > swingPrev and high > swingPrev and close < swingCurr
+
+f_bosBull(len) =>
+    close > ta.highest(high[1], len)
+
+f_bosBear(len) =>
+    close < ta.lowest(low[1], len)
+
+f_bullFvg(mult) =>
+    gap = low[1] > high[2] and low > high[2]
+    body = close - open
+    gap and body > 0 and body > ta.atr(5) * mult
+
+f_bearFvg(mult) =>
+    gap = high[1] < low[2] and high < low[2]
+    body = open - close
+    gap and body > 0 and body > ta.atr(5) * mult
+
+f_bullOBTop() => close[1] < open[1] ? open[1] : na
+f_bullOBBottom() => close[1] < open[1] ? low[1] : na
+f_bearOBTop() => close[1] > open[1] ? high[1] : na
+f_bearOBBottom() => close[1] > open[1] ? open[1] : na
+
+calcSignals(tf) =>
+    closeTf = request.security(syminfo.tickerid, tf, close)
+    emaTf = request.security(syminfo.tickerid, tf, ta.ema(close, emaLength))
+    trendBullTf = closeTf > emaTf and emaTf > emaTf[1]
+    trendBearTf = closeTf < emaTf and emaTf < emaTf[1]
+
+    sweepBullTf = request.security(syminfo.tickerid, tf, f_sweepBull() ? 1.0 : 0.0) > 0
+    sweepBearTf = request.security(syminfo.tickerid, tf, f_sweepBear() ? 1.0 : 0.0) > 0
+
+    bosBullTf = request.security(syminfo.tickerid, tf, f_bosBull(structureLookback) ? 1.0 : 0.0) > 0
+    bosBearTf = request.security(syminfo.tickerid, tf, f_bosBear(structureLookback) ? 1.0 : 0.0) > 0
+
+    fvgBullTopTf = request.security(syminfo.tickerid, tf, f_bullFvg(atrDisplacement) ? low[1] : na)
+    fvgBullBottomTf = request.security(syminfo.tickerid, tf, f_bullFvg(atrDisplacement) ? high[2] : na)
+    fvgBearTopTf = request.security(syminfo.tickerid, tf, f_bearFvg(atrDisplacement) ? low[2] : na)
+    fvgBearBottomTf = request.security(syminfo.tickerid, tf, f_bearFvg(atrDisplacement) ? high[1] : na)
+
+    obBullTopTf = request.security(syminfo.tickerid, tf, f_bullOBTop())
+    obBullBottomTf = request.security(syminfo.tickerid, tf, f_bullOBBottom())
+    obBearTopTf = request.security(syminfo.tickerid, tf, f_bearOBTop())
+    obBearBottomTf = request.security(syminfo.tickerid, tf, f_bearOBBottom())
+
+    bullSignalTf = trendBullTf and sweepBullTf and bosBullTf and not na(fvgBullTopTf) and not na(fvgBullBottomTf) and not na(obBullTopTf) and not na(obBullBottomTf)
+    bearSignalTf = trendBearTf and sweepBearTf and bosBearTf and not na(fvgBearTopTf) and not na(fvgBearBottomTf) and not na(obBearTopTf) and not na(obBearBottomTf)
+
+    [trendBullTf, trendBearTf, bullSignalTf, obBullTopTf, obBullBottomTf, fvgBullTopTf, fvgBullBottomTf, sweepBullTf, bosBullTf,
+     bearSignalTf, obBearTopTf, obBearBottomTf, fvgBearTopTf, fvgBearBottomTf, sweepBearTf, bosBearTf]
+
+// === Préparation ===
+var label[] signalLabels = array.new<label>()
+var line[] orderBlockLines = array.new<line>()
+var box[] fvgBoxes = array.new<box>()
+
+var bool[] prevBullSignals = array.new_bool(array.size(timeframesInput), false)
+var bool[] prevBearSignals = array.new_bool(array.size(timeframesInput), false)
+
+var table statusTable = table.new(position.top_right, 5, array.size(timeframesInput) + 1, border_width=1, border_color=color.new(color.gray, 70))
+
+tfNames = array.from("1H", "30m", "15m", "5m", "Custom5")
+
+var bool aggregatedBullSignal = false
+var bool aggregatedBearSignal = false
+
+aggregatedBullSignal := false
+aggregatedBearSignal := false
+
+if barstate.islast
+    table.cell(statusTable, 0, 0, "TF", text_color=color.white, text_align=text.align_center, bgcolor=color.new(color.blue, 85))
+    table.cell(statusTable, 1, 0, "Flux", text_color=color.white, text_align=text.align_center, bgcolor=color.new(color.blue, 85))
+    table.cell(statusTable, 2, 0, "Sweep", text_color=color.white, text_align=text.align_center, bgcolor=color.new(color.blue, 85))
+    table.cell(statusTable, 3, 0, "MSS", text_color=color.white, text_align=text.align_center, bgcolor=color.new(color.blue, 85))
+    table.cell(statusTable, 4, 0, "Signal", text_color=color.white, text_align=text.align_center, bgcolor=color.new(color.blue, 85))
+
+for i = 0 to array.size(timeframesInput) - 1
+    tf = array.get(timeframesInput, i)
+    tfAlias = i < array.size(tfNames) ? array.get(tfNames, i) : tf
+
+    [trendBullTf, trendBearTf, bullSignalTf, obBullTopTf, obBullBottomTf, fvgBullTopTf, fvgBullBottomTf, sweepBullTf, bosBullTf,
+     bearSignalTf, obBearTopTf, obBearBottomTf, fvgBearTopTf, fvgBearBottomTf, sweepBearTf, bosBearTf] = calcSignals(tf)
+
+    prevBull = array.get(prevBullSignals, i)
+    prevBear = array.get(prevBearSignals, i)
+
+    fluxText = trendBullTf ? "Haussier" : trendBearTf ? "Baissier" : "Neutre"
+    fluxColor = trendBullTf ? color.new(color.green, 0) : trendBearTf ? color.new(color.red, 0) : color.new(color.orange, 0)
+    sweepText = trendBullTf ? (sweepBullTf ? "OK" : "--") : trendBearTf ? (sweepBearTf ? "OK" : "--") : "--"
+    mssText = trendBullTf ? (bosBullTf ? "OK" : "--") : trendBearTf ? (bosBearTf ? "OK" : "--") : "--"
+    signalText = bullSignalTf ? "BUY" : bearSignalTf ? "SELL" : ""
+    signalColor = bullSignalTf ? color.new(color.green, 0) : bearSignalTf ? color.new(color.red, 0) : color.new(color.gray, 65)
+
+    if barstate.islast
+        table.cell(statusTable, 0, i + 1, tfAlias, text_color=color.white, text_align=text.align_center, bgcolor=color.new(color.black, 80))
+        table.cell(statusTable, 1, i + 1, fluxText, text_color=fluxColor, text_align=text.align_center)
+        table.cell(statusTable, 2, i + 1, sweepText, text_color=sweepText == "OK" ? color.new(color.green, 0) : color.new(color.gray, 70), text_align=text.align_center)
+        table.cell(statusTable, 3, i + 1, mssText, text_color=mssText == "OK" ? color.new(color.green, 0) : color.new(color.gray, 70), text_align=text.align_center)
+        table.cell(statusTable, 4, i + 1, signalText, text_color=signalColor, text_align=text.align_center)
+
+    if bullSignalTf and not prevBull
+        if showOrderBlocks and not na(obBullTopTf) and not na(obBullBottomTf)
+            lineColor = color.new(color.green, 30)
+            obLine = line.new(x1=bar_index, y1=obBullTopTf, x2=bar_index + extendBars, y2=obBullTopTf, xloc=xloc.bar_index, extend=extend.right, color=lineColor, width=2)
+            array.push(orderBlockLines, obLine)
+        if showBoxes and not na(fvgBullTopTf) and not na(fvgBullBottomTf)
+            boxColor = color.new(color.green, 85)
+            fvgBox = box.new(left=bar_index, top=fvgBullTopTf, right=bar_index + extendBars, bottom=fvgBullBottomTf, xloc=xloc.bar_index, extend=extend.right, bgcolor=boxColor, border_color=color.new(color.green, 40))
+            array.push(fvgBoxes, fvgBox)
+        labelPrice = nz(obBullTopTf, close)
+        lbl = label.new(x=bar_index, y=labelPrice, text=tfAlias + " BUY", xloc=xloc.bar_index, style=label.style_label_up, color=color.new(color.green, 15), textcolor=color.black, size=size.tiny)
+        array.push(signalLabels, lbl)
+
+    if bearSignalTf and not prevBear
+        if showOrderBlocks and not na(obBearTopTf) and not na(obBearBottomTf)
+            lineColorBear = color.new(color.red, 30)
+            obLineBear = line.new(x1=bar_index, y1=obBearBottomTf, x2=bar_index + extendBars, y2=obBearBottomTf, xloc=xloc.bar_index, extend=extend.right, color=lineColorBear, width=2)
+            array.push(orderBlockLines, obLineBear)
+        if showBoxes and not na(fvgBearTopTf) and not na(fvgBearBottomTf)
+            boxColorBear = color.new(color.red, 85)
+            fvgBoxBear = box.new(left=bar_index, top=fvgBearTopTf, right=bar_index + extendBars, bottom=fvgBearBottomTf, xloc=xloc.bar_index, extend=extend.right, bgcolor=boxColorBear, border_color=color.new(color.red, 40))
+            array.push(fvgBoxes, fvgBoxBear)
+        labelPriceBear = nz(obBearBottomTf, close)
+        lblBear = label.new(x=bar_index, y=labelPriceBear, text=tfAlias + " SELL", xloc=xloc.bar_index, style=label.style_label_down, color=color.new(color.red, 15), textcolor=color.white, size=size.tiny)
+        array.push(signalLabels, lblBear)
+
+    array.set(prevBullSignals, i, bullSignalTf)
+    array.set(prevBearSignals, i, bearSignalTf)
+
+    aggregatedBullSignal := aggregatedBullSignal or bullSignalTf
+    aggregatedBearSignal := aggregatedBearSignal or bearSignalTf
+
+plotshape(aggregatedBullSignal and not aggregatedBullSignal[1], title="Signal Achat", location=location.belowbar, color=color.new(color.green, 0), style=shape.triangleup, size=size.small, text="BUY")
+plotshape(aggregatedBearSignal and not aggregatedBearSignal[1], title="Signal Vente", location=location.abovebar, color=color.new(color.red, 0), style=shape.triangledown, size=size.small, text="SELL")
+
+alertcondition(aggregatedBullSignal and not aggregatedBullSignal[1], title="Achat confirmé", message="Signal d'achat multi-unité de temps")
+alertcondition(aggregatedBearSignal and not aggregatedBearSignal[1], title="Vente confirmée", message="Signal de vente multi-unité de temps")
+
+// Nettoyage des objets excédentaires pour préserver les ressources
+maxElements = 100
+while array.size(signalLabels) > maxElements
+    lblToDel = array.shift(signalLabels)
+    label.delete(lblToDel)
+
+while array.size(orderBlockLines) > maxElements
+    lineToDel = array.shift(orderBlockLines)
+    line.delete(lineToDel)
+
+while array.size(fvgBoxes) > maxElements
+    boxToDel = array.shift(fvgBoxes)
+    box.delete(boxToDel)
